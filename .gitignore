@@ -1,0 +1,7 @@
+__pycache__/*
+app/__pycache__/*
+build/*
+capstone_project.egg-info/
+data/
+tests/__pycache__/
+.env
