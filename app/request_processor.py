@@ -45,17 +45,48 @@ class RequestProcessor:
         self.last_grounded_items: list[dict[str, Any]] = []
         self._lemmatize_chain: Any | None = None
         self._lemmatize_chain_ready = False
+        self._thread_id: str | None = None
         self.tracer = LangSmithTracer(config=self.config)
         self.tools = self._build_tools()
 
+    def set_thread_id(self, thread_id: str) -> None:
+        """Set the thread ID for LangSmith tracing."""
+        self._thread_id = thread_id
+        self.downloader.set_thread_id(thread_id)
+
+    def get_thread_id(self) -> str | None:
+        """Get the current thread ID."""
+        return self._thread_id
+
     def _build_tools(self) -> ToolRegistry:
         tools = ToolRegistry()
-        tools.register("validate_youtube_video", lambda youtube_url: self.validate_youtube_video(youtube_url))
-        tools.register("get_video_id", lambda youtube_url: self.downloader.get_video_id(youtube_url))
-        tools.register("get_video_metadata", lambda youtube_url: self.downloader.get_video_metadata(youtube_url))
-        tools.register("find_downloaded_audio", lambda video_id: self.downloader.find_downloaded_audio(video_id))
-        tools.register("has_embeddings_for_video", lambda video_id: self.vector_db.has_embeddings_for_video(video_id))
-        tools.register("download_audio", lambda youtube_url: self.downloader.download(youtube_url))
+        tools.register(
+            "validate_youtube_video",
+            lambda youtube_url: self.validate_youtube_video(youtube_url),
+        )
+        tools.register(
+            "get_video_id",
+            lambda youtube_url: self.downloader.get_video_id(youtube_url),
+        )
+        tools.register(
+            "get_video_metadata",
+            lambda youtube_url: self.downloader.get_video_metadata(youtube_url),
+        )
+        tools.register(
+            "find_downloaded_audio",
+            lambda video_id: self.downloader.find_downloaded_audio(video_id),
+        )
+        tools.register(
+            "is_video_processed",
+            lambda video_id: self.downloader.is_video_processed(video_id),
+        )
+        tools.register(
+            "has_embeddings_for_video",
+            lambda video_id: self.vector_db.has_embeddings_for_video(video_id),
+        )
+        tools.register(
+            "download_audio", lambda youtube_url: self.downloader.download(youtube_url)
+        )
         tools.register(
             "process_audio",
             lambda audio_path: self.process_audio(normalize_path_arg(audio_path)),
@@ -82,24 +113,46 @@ class RequestProcessor:
         )
         tools.register(
             "build_answer",
-            lambda question, contexts: self.llm.build_answer(question=question, contexts=contexts),
+            lambda question, contexts: self.llm.build_answer(
+                question=question, contexts=contexts
+            ),
         )
         return tools
 
     def validate_youtube_video(self, youtube_url: str) -> dict[str, Any]:
         """Validates URL format and checks whether YouTube video metadata is accessible."""
         try:
+            from app.cache import CacheClient
+
+            cache = CacheClient(self.config, use_shared=True)
+            cached = cache.get(f"validate:{youtube_url}")
+            if cached is not None:
+                return cached
+        except Exception:
+            pass
+
+        try:
             video_id = self.downloader.get_video_id(youtube_url)
             metadata = self.downloader.get_video_metadata(youtube_url)
             title = str(metadata.get("title", "")).strip()
             has_title = bool(title)
-            return {
+            result = {
                 "valid": has_title,
                 "video_id": video_id,
                 "title": title,
                 "author": str(metadata.get("author", "")),
                 "reason": "" if has_title else "Video metadata did not return a title.",
             }
+
+            try:
+                from app.cache import CacheClient
+
+                cache = CacheClient(self.config, use_shared=True)
+                cache.set(f"validate:{youtube_url}", result, ttl=86400)
+            except Exception:
+                pass
+
+            return result
         except Exception as exc:
             return {
                 "valid": False,
@@ -113,7 +166,9 @@ class RequestProcessor:
         for _ in self.process_video_with_progress(youtube_url):
             pass
 
-    def process_video_with_progress(self, youtube_url: str) -> Generator[dict[str, Any], None, None]:
+    def process_video_with_progress(
+        self, youtube_url: str
+    ) -> Generator[dict[str, Any], None, None]:
         start_ts = time.perf_counter()
 
         def event(stage: str, message: str) -> dict[str, Any]:
@@ -128,12 +183,17 @@ class RequestProcessor:
             run_type="chain",
             inputs={"youtube_url": youtube_url},
             tags=["ingestion"],
+            thread_id=self._thread_id,
         ) as run:
             video_id = self.tools.call("get_video_id", youtube_url=youtube_url)
-            self.current_video_metadata = self.tools.call("get_video_metadata", youtube_url=youtube_url)
+            self.current_video_metadata = self.tools.call(
+                "get_video_metadata", youtube_url=youtube_url
+            )
             yield event("metadata", "Fetched YouTube metadata.")
             existing_audio = self.tools.call("find_downloaded_audio", video_id=video_id)
-            has_embeddings = self.tools.call("has_embeddings_for_video", video_id=video_id)
+            has_embeddings = self.tools.call(
+                "has_embeddings_for_video", video_id=video_id
+            )
 
             if existing_audio is not None and has_embeddings:
                 self.current_audio_path = existing_audio
@@ -146,7 +206,10 @@ class RequestProcessor:
                         "audio_path": str(existing_audio),
                     }
                 )
-                yield event("done", "Video already indexed. Reusing cached audio and embeddings.")
+                yield event(
+                    "done",
+                    "Video already indexed. Reusing cached audio and embeddings.",
+                )
                 return
 
             if existing_audio is not None:
@@ -154,9 +217,15 @@ class RequestProcessor:
                 yield event("download", "Reusing previously downloaded audio.")
             else:
                 yield event("download", "Downloading audio from YouTube.")
-                self.current_audio_path = self.tools.call("download_audio", youtube_url=youtube_url)
-            yield event("download_done", "Audio is ready. Starting cleanup and transcription.")
-            self.current_transcript_chunks = self.tools.call("process_audio", audio_path=self.current_audio_path)
+                self.current_audio_path = self.tools.call(
+                    "download_audio", youtube_url=youtube_url
+                )
+            yield event(
+                "download_done", "Audio is ready. Starting cleanup and transcription."
+            )
+            self.current_transcript_chunks = self.tools.call(
+                "process_audio", audio_path=self.current_audio_path
+            )
             yield event(
                 "transcript_done",
                 f"Transcription complete with {len(self.current_transcript_chunks)} chunks.",
@@ -183,7 +252,9 @@ class RequestProcessor:
             if metadata_chunk:
                 enriched_chunks.append(metadata_chunk)
 
-            yield event("embedding", "Generating embeddings and indexing in vector database.")
+            yield event(
+                "embedding", "Generating embeddings and indexing in vector database."
+            )
             embeddable_chunks: list[dict[str, Any]] = []
             chunk_texts: list[str] = []
             for chunk in enriched_chunks:
@@ -197,7 +268,9 @@ class RequestProcessor:
                 embeddable_chunks.append(chunk)
                 chunk_texts.append(embedding_text)
 
-            chunk_embeddings = self.tools.call("generate_content_embeddings", texts=chunk_texts)
+            chunk_embeddings = self.tools.call(
+                "generate_content_embeddings", texts=chunk_texts
+            )
             for chunk, embedding in zip(embeddable_chunks, chunk_embeddings):
                 chunk["embedding"] = embedding
 
@@ -218,11 +291,20 @@ class RequestProcessor:
         return self.downloader.download(youtube_url)
 
     def process_audio(self, audio_path: Path) -> list[dict[str, Any]]:
-        transcript_path = self.config.transcripts_dir / f"{audio_path.stem}_transcript.json"
-        cached_payload = self._load_cached_transcript_payload(transcript_path, audio_path)
+        transcript_path = (
+            self.config.transcripts_dir / f"{audio_path.stem}_transcript.json"
+        )
+        cached_payload = self._load_cached_transcript_payload(
+            transcript_path, audio_path
+        )
         if cached_payload is not None:
-            self.current_clean_audio_path = Path(str(cached_payload.get("clean_audio", "")))
-            if self.current_clean_audio_path and not self.current_clean_audio_path.exists():
+            self.current_clean_audio_path = Path(
+                str(cached_payload.get("clean_audio", ""))
+            )
+            if (
+                self.current_clean_audio_path
+                and not self.current_clean_audio_path.exists()
+            ):
                 self.current_clean_audio_path = None
             self.current_transcript_words = list(cached_payload.get("words", []))
             self.current_transcript_chunks = list(cached_payload.get("chunks", []))
@@ -234,8 +316,12 @@ class RequestProcessor:
             return self.current_transcript_chunks
 
         self.current_clean_audio_path = self.audio_processor.clean_audio(audio_path)
-        self.current_transcript_words = self.audio_processor.transcribe_audio_file(self.current_clean_audio_path)
-        self.current_transcript_chunks = self.audio_processor.chunk_audio(self.current_transcript_words)
+        self.current_transcript_words = self.audio_processor.transcribe_audio_file(
+            self.current_clean_audio_path
+        )
+        self.current_transcript_chunks = self.audio_processor.chunk_audio(
+            self.current_transcript_words
+        )
 
         transcript_payload = {
             "source_audio": str(audio_path),
@@ -244,7 +330,9 @@ class RequestProcessor:
             "words": self.current_transcript_words,
             "chunks": self.current_transcript_chunks,
         }
-        transcript_path.write_text(json.dumps(transcript_payload, indent=2), encoding="utf-8")
+        transcript_path.write_text(
+            json.dumps(transcript_payload, indent=2), encoding="utf-8"
+        )
         return self.current_transcript_chunks
 
     def _load_cached_transcript_payload(
@@ -355,10 +443,14 @@ class RequestProcessor:
             f"publish_date: {publish_date}" if publish_date else "",
             f"duration_seconds: {length_seconds}" if length_seconds else "",
             f"views: {views}" if views else "",
-            f"keywords: {', '.join([str(k) for k in keywords if str(k).strip()])}" if keywords else "",
+            f"keywords: {', '.join([str(k) for k in keywords if str(k).strip()])}"
+            if keywords
+            else "",
             f"description: {description}" if description else "",
         ]
-        metadata_text = " | ".join([part for part in metadata_text_parts if part]).strip()
+        metadata_text = " | ".join(
+            [part for part in metadata_text_parts if part]
+        ).strip()
         if not metadata_text:
             return None
 
@@ -374,7 +466,7 @@ class RequestProcessor:
             "chunk_type": "video_metadata",
         }
 
-    def process_question(self, ques: str) -> str:
+    def process_question(self, ques: str, show_video: bool = False) -> str:
         question = ques.strip()
         if not question:
             return "Please ask a non-empty question."
@@ -386,6 +478,7 @@ class RequestProcessor:
             run_type="chain",
             inputs={"question": question, "video_id": self.current_audio_path.stem},
             tags=["rag", "question"],
+            thread_id=self._thread_id,
         ) as run:
             question_for_retrieval = preprocess_text(question)
             if not question_for_retrieval:
@@ -404,9 +497,15 @@ class RequestProcessor:
                 video_id=self.current_audio_path.stem,
             )
             self.last_retrieved_items = retrieved
-            grounded = [item for item in retrieved if float(item.get("score", 0.0)) >= self.config.score_threshold]
+            grounded = [
+                item
+                for item in retrieved
+                if float(item.get("score", 0.0)) >= self.config.score_threshold
+            ]
             self.last_grounded_items = grounded
-            top_score = max([float(item.get("score", 0.0)) for item in retrieved], default=0.0)
+            top_score = max(
+                [float(item.get("score", 0.0)) for item in retrieved], default=0.0
+            )
 
             diagnostics = RAGDiagnostics(
                 question=question_for_retrieval,
@@ -425,9 +524,8 @@ class RequestProcessor:
             self.last_rag_diagnostics = diagnostics
             run.add_metadata({"rag": diagnostics.to_dict()})
 
-            if (
-                self.config.enforce_video_scope_guardrail
-                and top_score < float(self.config.guardrail_min_relevance_score)
+            if self.config.enforce_video_scope_guardrail and top_score < float(
+                self.config.guardrail_min_relevance_score
             ):
                 diagnostics.guardrail_blocked = True
                 diagnostics.augmentation_detected = False
@@ -464,7 +562,12 @@ class RequestProcessor:
                         "I am sorry, I cannot answer that from this video because no grounded match "
                         f"was found above the {int(self.config.score_threshold * 100)}% threshold."
                     )
-                    run.set_outputs({"answer_type": "refusal", "rag_diagnostics": diagnostics.to_dict()})
+                    run.set_outputs(
+                        {
+                            "answer_type": "refusal",
+                            "rag_diagnostics": diagnostics.to_dict(),
+                        }
+                    )
                     if self.config.show_rag_diagnostics_in_chat:
                         return f"{refusal}\n\n[RAG] {json.dumps(diagnostics.to_dict())}"
                     return refusal
@@ -473,7 +576,9 @@ class RequestProcessor:
                 LOGGER.info("Using nearest-match fallback for retrieval.")
 
             contexts = self._build_llm_contexts_from_retrieval(grounded)
-            answer = self.tools.call("build_answer", question=question, contexts=contexts)
+            answer = self.tools.call(
+                "build_answer", question=question, contexts=contexts
+            )
             run.set_outputs(
                 {
                     "answer_type": "grounded_answer",
@@ -481,14 +586,46 @@ class RequestProcessor:
                     "rag_diagnostics": diagnostics.to_dict(),
                 }
             )
-            if self.config.show_rag_diagnostics_in_chat:
-                return f"{answer}\n\n[RAG] {json.dumps(diagnostics.to_dict())}"
-            return answer
+
+            chunks = []
+            for idx, item in enumerate(grounded):
+                metadata = item.get("metadata", {}) or {}
+                start = float(metadata.get("start", 0.0) or 0.0)
+                end = float(metadata.get("end", start) or start)
+                youtube_url = str(
+                    metadata.get("youtube_url", self.current_youtube_url or "")
+                ).strip()
+                timestamped_url = self._build_timestamped_youtube_url(
+                    youtube_url, start
+                )
+                chunks.append(
+                    {
+                        "text": item.get("text", ""),
+                        "start_seconds": int(start),
+                        "end_seconds": int(end),
+                        "score": item.get("score", 0.0),
+                        "youtube_url": youtube_url,
+                        "timestamped_url": timestamped_url,
+                    }
+                )
+
+            response = {
+                "answer": answer,
+                "video_url": self.current_youtube_url,
+                "show_video": show_video,  # NEW: flag to indicate if video player should be shown
+                "chunks": chunks,
+                "diagnostics": diagnostics.to_dict()
+                if self.config.show_rag_diagnostics_in_chat
+                else None,
+            }
+            return json.dumps(response)
 
     def answer_to_question(self, ans: str) -> str:
         return ans
 
-    def _build_llm_contexts_from_retrieval(self, items: list[dict[str, Any]]) -> list[str]:
+    def _build_llm_contexts_from_retrieval(
+        self, items: list[dict[str, Any]]
+    ) -> list[str]:
         contexts: list[str] = []
         for idx, item in enumerate(items):
             text = str(item.get("text", "")).strip()
@@ -498,7 +635,9 @@ class RequestProcessor:
             start = float(metadata.get("start", 0.0) or 0.0)
             end = float(metadata.get("end", start) or start)
             chunk_type = str(metadata.get("chunk_type", "transcript"))
-            youtube_url = str(metadata.get("youtube_url", self.current_youtube_url or "")).strip()
+            youtube_url = str(
+                metadata.get("youtube_url", self.current_youtube_url or "")
+            ).strip()
             timestamp_url = self._build_timestamped_youtube_url(youtube_url, start)
             score = float(item.get("score", 0.0) or 0.0)
             contexts.append(
@@ -515,7 +654,9 @@ class RequestProcessor:
             )
         return contexts
 
-    def _build_timestamped_youtube_url(self, youtube_url: str, start_seconds: float) -> str:
+    def _build_timestamped_youtube_url(
+        self, youtube_url: str, start_seconds: float
+    ) -> str:
         url = youtube_url.strip()
         if not url:
             return ""

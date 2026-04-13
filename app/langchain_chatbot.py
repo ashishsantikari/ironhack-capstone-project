@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generator
 
-from app.core import AppConfig, LOGGER
+from app.core import AppConfig, LOGGER, THREAD_MANAGER
 from app.request_processor import RequestProcessor
 
 
@@ -18,21 +18,82 @@ class ChatSessionState:
 
     video_ready: bool = False
     current_video_url: str | None = None
+    current_video_id: str | None = None
+    video_title: str | None = None
+    video_description: str | None = None
+    video_author: str | None = None
+    video_publish_date: str | None = None
+    chat_history: list[dict[str, str]] = field(default_factory=list)
+    thread_id: str | None = None
+    video_shown_in_chat: bool = False  # NEW: track if video player has been shown
+
+    def __post_init__(self) -> None:
+        if self.chat_history is None:
+            self.chat_history = []
+
+    def start_new_thread_for_video(self, video_id: str) -> str:
+        """Start a new thread when user chats about a new video."""
+        self.thread_id = THREAD_MANAGER.start_thread_for_video(video_id)
+        self.current_video_id = video_id
+        return self.thread_id
+
+    def get_thread_id(self) -> str | None:
+        """Get the current thread ID."""
+        return self.thread_id
+
+    def add_video_context(self, metadata: dict[str, Any]) -> None:
+        self.video_title = str(metadata.get("title", "")).strip()
+        self.video_description = str(metadata.get("description", "")).strip()
+        self.video_author = str(metadata.get("author", "")).strip()
+        self.video_publish_date = str(metadata.get("publish_date", "")).strip()
+
+    def get_video_context_for_prompt(self) -> str:
+        parts = []
+        if self.video_title:
+            parts.append(f"Video Title: {self.video_title}")
+        if self.video_author:
+            parts.append(f"Channel/Author: {self.video_author}")
+        if self.video_publish_date:
+            parts.append(f"Published: {self.video_publish_date}")
+        if self.video_description:
+            desc = self.video_description[:500]
+            if len(self.video_description) > 500:
+                desc += "..."
+            parts.append(f"Description: {desc}")
+        if parts:
+            return (
+                "\n".join(parts)
+                + "\n\nThe video has been processed and indexed. You can now answer questions about its content."
+            )
+        return ""
+
+    def add_user_message(self, message: str) -> None:
+        self.chat_history.append({"role": "user", "content": message})
+
+    def add_assistant_message(self, message: str) -> None:
+        self.chat_history.append({"role": "assistant", "content": message})
+
+    def get_chat_history_text(self) -> str:
+        if not self.chat_history:
+            return ""
+        lines = []
+        for msg in self.chat_history[-10:]:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            lines.append(
+                f"User: {content}" if role == "user" else f"Assistant: {content}"
+            )
+        return "\n".join(lines)
 
 
 class LangChainToolChatbot:
-    """Tool-calling chatbot wrapper powered by LangChain."""
+    """Tool-calling chatbot using LangChain AgentExecutor."""
 
     def __init__(self, processor: RequestProcessor, config: AppConfig) -> None:
         self.processor = processor
         self.config = config
-        self._tool_map = self._build_tools()
         self._llm = self._build_llm() if self.config.use_openai_llm else None
-        self._llm_with_tools = (
-            self._llm.bind_tools(list(self._tool_map.values()))
-            if self._llm is not None
-            else None
-        )
+        self._agent_executor = self._build_agent_executor() if self._llm else None
 
     def _build_llm(self) -> Any:
         try:
@@ -59,18 +120,24 @@ class LangChainToolChatbot:
             max_retries=1,
         )
 
-    def _build_tools(self) -> dict[str, Any]:
+    def _build_agent_executor(self) -> Any:
         try:
+            from langchain.agents import create_agent
             from langchain_core.tools import tool
+            from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
         except ModuleNotFoundError as exc:
-            raise RuntimeError("Missing dependency 'langchain-core'. Install with: pip install langchain") from exc
+            raise RuntimeError(
+                "Missing dependency 'langchain'. Install with: pip install langchain"
+            ) from exc
 
         @tool("process_youtube_video")
         def process_youtube_video(youtube_url: str) -> str:
             """Process a YouTube URL and prepare transcript + embeddings for grounded QA."""
             progress_messages: list[str] = []
             for progress in self.processor.process_video_with_progress(youtube_url):
-                progress_messages.append(f"{progress['message']} (t+{progress['elapsed_s']}s)")
+                progress_messages.append(
+                    f"{progress['message']} (t+{progress['elapsed_s']}s)"
+                )
             return "\n".join(progress_messages) or "Video processing completed."
 
         @tool("validate_youtube_video")
@@ -103,13 +170,30 @@ class LangChainToolChatbot:
                 }
             )
 
-        return {
-            "extract_youtube_url_from_text": extract_youtube_url_from_text,
-            "validate_youtube_video": validate_youtube_video,
-            "process_youtube_video": process_youtube_video,
-            "answer_video_question": answer_video_question,
-            "get_video_status": get_video_status,
-        }
+        tools = [
+            extract_youtube_url_from_text,
+            validate_youtube_video,
+            process_youtube_video,
+            answer_video_question,
+            get_video_status,
+        ]
+
+        system_prompt = """You are a helpful YouTube grounded QA assistant.
+Your workflow:
+1) If user shares a YouTube URL, validate it and process the video for Q&A.
+2) If video is already processed, answer questions about it using the transcript.
+3) If no video is loaded, encourage the user to share a YouTube URL.
+4) Never answer questions outside the video context.
+5) Keep responses concise and friendly.
+6) Include timestamp references [T+MM:SS] when citing video content.
+7) Provide source URLs with timestamps for claims."""
+
+        agent = create_agent(
+            self._llm,
+            tools,
+            system_prompt=system_prompt,
+        )
+        return agent
 
     def respond(
         self,
@@ -119,7 +203,9 @@ class LangChainToolChatbot:
     ) -> tuple[str, ChatSessionState]:
         final_text = ""
         final_state = state
-        for event in self.respond_stream(user_message=user_message, history=history, state=state):
+        for event in self.respond_stream(
+            user_message=user_message, history=history, state=state
+        ):
             if event["type"] == "final":
                 final_text = str(event["content"])
                 final_state = event["state"]
@@ -137,7 +223,9 @@ class LangChainToolChatbot:
             yield " ".join(accum)
 
     def _extract_youtube_url(self, text: str) -> str | None:
-        pattern = re.compile(r"(https?://(?:www\.)?(?:youtube\.com|youtu\.be)/\S+)", re.IGNORECASE)
+        pattern = re.compile(
+            r"(https?://(?:www\.)?(?:youtube\.com|youtu\.be)/\S+)", re.IGNORECASE
+        )
         match = pattern.search(text)
         return match.group(1).strip() if match else None
 
@@ -147,170 +235,183 @@ class LangChainToolChatbot:
         history: list[dict[str, str]],
         state: ChatSessionState,
     ) -> Generator[dict[str, Any], None, None]:
-        if self._llm_with_tools is None:
-            yield from self._respond_stream_local(user_message=user_message, state=state)
-            return
-
-        try:
-            from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("Missing dependency 'langchain-core'. Install with: pip install langchain") from exc
-
-        system_prompt = (
-            "You are a helpful YouTube grounded QA assistant.\n"
-            "Rules:\n"
-            "1) Always encourage the user to provide a YouTube URL if none is loaded.\n"
-            "2) First call extract_youtube_url_from_text with the user's latest message.\n"
-            "3) If an URL is found, call validate_youtube_video.\n"
-            "4) Only if valid=true, call process_youtube_video for that URL.\n"
-            "5) If valid=false, explain why and ask for another URL.\n"
-            "6) If user asks a question and video is ready, call answer_video_question.\n"
-            "7) Keep responses concise and friendly.\n"
-            "8) Never answer outside grounded video context or related to the video."
-        )
-
-        messages: list[Any] = [SystemMessage(content=system_prompt)]
-        for item in history[-12:]:
-            role = item.get("role")
-            content = item.get("content", "")
-            if role == "user":
-                messages.append(HumanMessage(content=content))
-            elif role == "assistant":
-                messages.append(("assistant", content))
-        messages.append(HumanMessage(content=user_message))
-
-        # Let the LLM iteratively plan tools across turns (extract -> validate -> process -> answer).
-        for _ in range(4):
-            ai_message = self._llm_with_tools.invoke(messages)
-            if not getattr(ai_message, "tool_calls", None):
-                content = getattr(ai_message, "content", "") or ""
-                LOGGER.info("LangChain chatbot response generated.")
-                yield {"type": "final", "content": str(content), "state": state}
-                return
-
-            messages.append(ai_message)
-            for call in ai_message.tool_calls:
-                tool_name = call.get("name")
-                args = call.get("args", {}) or {}
-                emitted_tool_completion = False
-
-                yield {
-                    "type": "progress_partial",
-                    "content": f"Running tool: {tool_name}",
-                    "state": state,
-                }
-
-                if tool_name not in self._tool_map:
-                    tool_output = f"Tool {tool_name} is unavailable."
-                elif tool_name == "process_youtube_video":
-                    youtube_url = str(args.get("youtube_url", "")).strip()
-                    if not youtube_url:
-                        tool_output = "Missing youtube_url argument for processing."
-                    else:
-                        progress_lines: list[str] = []
-                        for progress in self.processor.process_video_with_progress(youtube_url):
-                            line = f"{progress['message']} (t+{progress['elapsed_s']}s)"
-                            progress_lines.append(line)
-                            for partial in self._stream_text_tokens(line):
-                                yield {
-                                    "type": "progress_partial",
-                                    "content": partial,
-                                    "state": state,
-                                }
-                            yield {"type": "progress_commit", "state": state}
-                        state.video_ready = True
-                        state.current_video_url = youtube_url
-                        tool_output = "\n".join(progress_lines) or "Video processing completed."
-                        yield {
-                            "type": "progress_partial",
-                            "content": "Tool completed: process_youtube_video",
-                            "state": state,
-                        }
-                        yield {"type": "progress_commit", "state": state}
-                        emitted_tool_completion = True
-                else:
-                    tool_output = str(self._tool_map[tool_name].invoke(args))
-                    yield {
-                        "type": "progress_partial",
-                        "content": f"Tool completed: {tool_name}",
-                        "state": state,
-                    }
-                    yield {"type": "progress_commit", "state": state}
-                    emitted_tool_completion = True
-
-                if not emitted_tool_completion:
-                    yield {
-                        "type": "progress_partial",
-                        "content": f"Tool completed: {tool_name}",
-                        "state": state,
-                    }
-                    yield {"type": "progress_commit", "state": state}
-
-                messages.append(
-                    ToolMessage(
-                        content=tool_output,
-                        tool_call_id=call["id"],
-                    )
-                )
-
-        yield {
-            "type": "final",
-            "content": (
-                "I couldn't complete the tool workflow in time. "
-                "Please rephrase your message or share the YouTube URL again."
-            ),
-            "state": state,
-        }
+        # Always use local flow for now - the agent integration needs more setup
+        yield from self._respond_stream_local(user_message=user_message, state=state)
+        return
 
     def _respond_stream_local(
         self,
         user_message: str,
         state: ChatSessionState,
     ) -> Generator[dict[str, Any], None, None]:
+        if state.thread_id is None:
+            import uuid
+            from app.core import THREAD_MANAGER
+
+            if state.current_video_id:
+                state.thread_id = THREAD_MANAGER.start_thread_for_video(
+                    state.current_video_id
+                )
+            else:
+                state.thread_id = str(uuid.uuid4())
+            self.processor.set_thread_id(state.thread_id)
+
+            if self.processor.tracer:
+                self.processor.tracer.trace(
+                    name="conversation_start",
+                    inputs={"user_message": user_message[:100]},
+                    run_type="chain",
+                    thread_id=state.thread_id,
+                )
+
         youtube_url = self._extract_youtube_url(user_message)
         if youtube_url:
-            yield {"type": "progress_partial", "content": "Validating YouTube URL...", "state": state}
+            yield {
+                "type": "progress_partial",
+                "content": "Validating YouTube URL...",
+                "state": state,
+            }
             yield {"type": "progress_commit", "state": state}
             validation = self.processor.validate_youtube_video(youtube_url)
             if not bool(validation.get("valid", False)):
                 reason = str(validation.get("reason", "URL is not accessible."))
                 yield {
                     "type": "final",
-                    "content": (
-                        "I couldn't validate that YouTube video.\n"
-                        f"Reason: {reason}\n"
-                        "Please share another valid YouTube URL."
+                    "content": json.dumps(
+                        {
+                            "answer": (
+                                "I couldn't validate that YouTube video.\n"
+                                f"Reason: {reason}\n"
+                                "Please share another valid YouTube URL."
+                            ),
+                            "video_url": None,
+                            "show_video": False,
+                            "chunks": [],
+                        }
                     ),
                     "state": state,
                 }
                 return
 
+            video_id = self.processor.downloader.get_video_id(youtube_url)
+            if state.current_video_id != video_id:
+                thread_id = state.start_new_thread_for_video(video_id)
+                self.processor.set_thread_id(thread_id)
+
+            processed_status = self.processor.downloader.is_video_processed(video_id)
+            metadata = self.processor.downloader.get_video_metadata(youtube_url)
+
+            if processed_status.get("processed", False):
+                state.video_ready = True
+                state.current_video_url = youtube_url
+                state.video_shown_in_chat = False  # Reset flag for new/cached video
+                state.add_video_context(metadata)
+                self.processor.current_video_metadata = metadata
+                self.processor.current_audio_path = (
+                    self.processor.downloader.find_downloaded_audio(video_id)
+                )
+                final_text = (
+                    f"Video already processed! Found cached data for: {metadata.get('title', 'video')}\n\n"
+                    f"{state.get_video_context_for_prompt()}\n\n"
+                    "Feel free to ask any questions about the video!"
+                )
+                yield {
+                    "type": "final",
+                    "content": json.dumps(
+                        {
+                            "answer": final_text,
+                            "video_url": youtube_url,
+                            "show_video": True,  # Show video after processing
+                            "chunks": [],
+                        }
+                    ),
+                    "state": state,
+                }
+                state.video_shown_in_chat = True  # Mark as shown
+                return
+
             for progress in self.processor.process_video_with_progress(youtube_url):
                 line = f"{progress['message']} (t+{progress['elapsed_s']}s)"
                 for partial in self._stream_text_tokens(line):
-                    yield {"type": "progress_partial", "content": partial, "state": state}
+                    yield {
+                        "type": "progress_partial",
+                        "content": partial,
+                        "state": state,
+                    }
                 yield {"type": "progress_commit", "state": state}
 
             state.video_ready = True
             state.current_video_url = youtube_url
-            title = str(validation.get("title", "")).strip()
+            state.video_shown_in_chat = False  # Reset flag for new video
+            state.add_video_context(metadata)
+            chat_history_text = state.get_chat_history_text()
             final_text = (
-                f"Video is ready for Q&A: {title}"
-                if title
-                else "Video is ready for Q&A."
+                f"Video is ready for Q&A: {metadata.get('title', 'video')}\n\n"
+                f"{state.get_video_context_for_prompt()}"
             )
-            yield {"type": "final", "content": final_text, "state": state}
+            yield {
+                "type": "final",
+                "content": json.dumps(
+                    {
+                        "answer": final_text,
+                        "video_url": youtube_url,
+                        "show_video": True,  # Show video after processing
+                        "chunks": [],
+                    }
+                ),
+                "state": state,
+            }
+            state.video_shown_in_chat = True  # Mark as shown
             return
+
+        if state.current_video_id and state.thread_id:
+            if self.processor.tracer is not None:
+                self.processor.tracer.trace(
+                    name="user_question",
+                    inputs={"question": user_message},
+                    run_type="chat",
+                    thread_id=state.thread_id,
+                )
 
         if self.processor.current_audio_path is None:
             yield {
                 "type": "final",
-                "content": "Please share a YouTube URL first, and I will process it locally for grounded Q&A.",
+                "content": json.dumps(
+                    {
+                        "answer": "Please share a YouTube URL first, and I will process it locally for grounded Q&A.",
+                        "video_url": None,
+                        "show_video": False,
+                        "chunks": [],
+                    }
+                ),
                 "state": state,
             }
             return
 
-        yield {"type": "progress_partial", "content": "Searching transcript context locally...", "state": state}
+        state.add_user_message(user_message)
+
+        video_context = state.get_video_context_for_prompt()
+
+        yield {
+            "type": "progress_partial",
+            "content": "Searching transcript context locally...",
+            "state": state,
+        }
         yield {"type": "progress_commit", "state": state}
-        answer = self.processor.process_question(user_message)
-        yield {"type": "final", "content": answer, "state": state}
+
+        # Show video player only on first question after video is ready
+        show_video = state.video_ready and not state.video_shown_in_chat
+        answer_json = self.processor.process_question(
+            user_message, show_video=show_video
+        )
+
+        # Mark video as shown after first answer
+        if show_video:
+            state.video_shown_in_chat = True
+
+        state.add_assistant_message(answer_json)
+        yield {
+            "type": "final",
+            "content": answer_json,
+            "state": state,
+        }

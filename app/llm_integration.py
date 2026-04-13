@@ -34,15 +34,16 @@ class LlmIntegration:
 
         context_block = "\n\n".join(contexts[: self.config.top_k])
         system_prompt = (
-            "You answer only using provided transcript context from one YouTube video. "
-            "If the answer is not in context, say you cannot answer from this video. "
-            "When the user asks for a timestamp, use metadata.timestamped_url from context."
+            "You are a grounded YouTube QA assistant answering from a single video's transcript. "
+            "Always answer elaborately with detail and depth - provide thorough explanations, not just yes/no answers. "
+            "Always include source timestamps (format as [T+MM:SS]) for each piece of evidence. "
+            "Include the metadata.timestamped_url as a clickable link when available. "
+            "If the answer is not in context, say so honestly - do not make up information."
         )
         user_prompt = (
             f"Question:\n{question}\n\n"
-            f"Transcript context:\n{context_block}\n\n"
-            "Answer using only these contexts. "
-            "If relevant, include the exact metadata.timestamped_url."
+            f"Transcript contexts:\n{context_block}\n\n"
+            "Provide a detailed, well-cited answer."
         )
         try:
             response = self._openai_client.responses.create(
@@ -55,7 +56,10 @@ class LlmIntegration:
             return response.output_text.strip()
         except Exception as exc:
             if self.config.fallback_to_local_on_openai_network_error:
-                LOGGER.warning("OpenAI answer generation unavailable (%s). Falling back to local formatter.", exc)
+                LOGGER.warning(
+                    "OpenAI answer generation unavailable (%s). Falling back to local formatter.",
+                    exc,
+                )
                 return self._build_answer_local(question=question, contexts=contexts)
             raise RuntimeError(
                 "OpenAI answer generation failed due to network/DNS issue. "
@@ -84,22 +88,30 @@ class LlmIntegration:
             text = re.sub(r"\n{3,}", "\n\n", text).strip()
             return text or self._build_local_formatter_fallback(question, contexts)
         except Exception as exc:
-            LOGGER.warning("Local HF answer generation unavailable (%s). Falling back to formatter.", exc)
+            LOGGER.warning(
+                "Local HF answer generation unavailable (%s). Falling back to formatter.",
+                exc,
+            )
             return self._build_local_formatter_fallback(question, contexts)
 
     def _build_local_prompt(self, question: str, contexts: list[str]) -> str:
         context_block = "\n\n".join(contexts[: self.config.top_k])
         return (
             "You are a grounded YouTube QA assistant.\n"
-            "Use only the provided contexts.\n"
-            "If answer is missing, say so.\n"
-            "If user asks for timestamp, include metadata.timestamped_url exactly.\n\n"
+            "Use only the provided contexts from the video transcript.\n"
+            "Always answer elaborately with detail and depth.\n"
+            "Always include the source timestamp (metadata.start_seconds) for each claim or piece of information.\n"
+            "Format timestamps as [T+MM:SS] where MM is minutes and SS is seconds.\n"
+            "Include the metadata.timestamped_url for reference when available.\n"
+            "If answer is missing from context, say so honestly.\n\n"
             f"Question:\n{question}\n\n"
             f"Contexts:\n{context_block}\n\n"
             "Answer:"
         )
 
-    def _build_local_formatter_fallback(self, question: str, contexts: list[str]) -> str:
+    def _build_local_formatter_fallback(
+        self, question: str, contexts: list[str]
+    ) -> str:
         top_contexts = contexts[:2]
         context_block = "\n\n".join(f"- {ctx}" for ctx in top_contexts)
         return (

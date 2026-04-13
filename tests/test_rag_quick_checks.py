@@ -5,7 +5,8 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from main import AppConfig, RequestProcessor, preprocess_text
+from app.core import AppConfig, preprocess_text
+from app.request_processor import RequestProcessor
 
 
 class _FakeEmbeddings:
@@ -21,7 +22,9 @@ class _FakeVectorDB:
     def __init__(self, results: list[dict]):
         self._results = results
 
-    def query(self, question_embedding: list[float], top_k: int, video_id: str | None = None) -> list[dict]:
+    def query(
+        self, question_embedding: list[float], top_k: int, video_id: str | None = None
+    ) -> list[dict]:
         _ = (question_embedding, top_k, video_id)
         return self._results
 

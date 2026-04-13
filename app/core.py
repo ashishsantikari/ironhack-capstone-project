@@ -23,6 +23,8 @@ except ModuleNotFoundError:
 if load_dotenv is not None:
     load_dotenv()
 
+os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +53,7 @@ def log_call(func: Any) -> Any:
         return func
 
     if inspect.isgeneratorfunction(func):
+
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             LOGGER.info("Start: %s", func.__qualname__)
@@ -147,15 +150,25 @@ class AppConfig:
 
     def __post_init__(self) -> None:
         # Optional runtime switches; defaults remain local-first.
-        self.use_openai_transcription = _env_bool("USE_OPENAI_TRANSCRIPTION", self.use_openai_transcription)
-        self.use_openai_embeddings = _env_bool("USE_OPENAI_EMBEDDINGS", self.use_openai_embeddings)
+        self.use_openai_transcription = _env_bool(
+            "USE_OPENAI_TRANSCRIPTION", self.use_openai_transcription
+        )
+        self.use_openai_embeddings = _env_bool(
+            "USE_OPENAI_EMBEDDINGS", self.use_openai_embeddings
+        )
         self.use_openai_llm = _env_bool("USE_OPENAI_LLM", self.use_openai_llm)
 
         # Allow model override without code edits.
-        self.local_chat_model_id = os.getenv("LOCAL_CHAT_MODEL_ID", self.local_chat_model_id)
+        self.local_chat_model_id = os.getenv(
+            "LOCAL_CHAT_MODEL_ID", self.local_chat_model_id
+        )
         self.openai_chat_model = os.getenv("OPENAI_CHAT_MODEL", self.openai_chat_model)
-        self.openai_embedding_model = os.getenv("OPENAI_EMBEDDING_MODEL", self.openai_embedding_model)
-        self.openai_transcription_model = os.getenv("OPENAI_TRANSCRIPTION_MODEL", self.openai_transcription_model)
+        self.openai_embedding_model = os.getenv(
+            "OPENAI_EMBEDDING_MODEL", self.openai_embedding_model
+        )
+        self.openai_transcription_model = os.getenv(
+            "OPENAI_TRANSCRIPTION_MODEL", self.openai_transcription_model
+        )
 
 
 @log_call
@@ -164,7 +177,9 @@ def build_openai_client(config: AppConfig) -> Any:
     try:
         from openai import OpenAI
     except ModuleNotFoundError as exc:
-        raise RuntimeError("Missing dependency 'openai'. Install it with: pip install openai") from exc
+        raise RuntimeError(
+            "Missing dependency 'openai'. Install it with: pip install openai"
+        ) from exc
 
     api_key = os.getenv(config.openai_api_key_env)
     if not api_key:
@@ -227,6 +242,40 @@ class TraceRun:
         return False
 
 
+class ThreadManager:
+    """Manages LangSmith threads based on video context.
+
+    A new thread is created whenever the user starts chatting about a new video.
+    All traces within a conversation about that video are grouped under the same thread.
+    """
+
+    def __init__(self) -> None:
+        self._current_thread_id: str | None = None
+        self._current_video_id: str | None = None
+
+    def start_thread_for_video(self, video_id: str) -> str:
+        """Start a new thread for a video if not already on that video."""
+        import uuid
+
+        if self._current_video_id != video_id:
+            self._current_video_id = video_id
+            self._current_thread_id = str(uuid.uuid4())
+            LOGGER.info("Started new LangSmith thread for video: %s", video_id)
+        return self._current_thread_id or ""
+
+    def get_current_thread(self) -> str | None:
+        """Get the current thread ID."""
+        return self._current_thread_id
+
+    def reset_for_new_video(self) -> None:
+        """Reset thread when user moves to a new video."""
+        self._current_thread_id = None
+        self._current_video_id = None
+
+
+THREAD_MANAGER = ThreadManager()
+
+
 class LangSmithTracer:
     """Optional LangSmith tracing wrapper with graceful fallback."""
 
@@ -234,13 +283,17 @@ class LangSmithTracer:
         self.config = config
         self.enabled = False
         self.client: Any | None = None
-        self.project_name: str = os.getenv("LANGSMITH_PROJECT", self.config.langsmith_project)
+        self.project_name: str = os.getenv(
+            "LANGSMITH_PROJECT", self.config.langsmith_project
+        )
 
         if not self.config.use_langsmith_tracing:
             LOGGER.info("LangSmith tracing disabled by config.")
             return
 
-        api_key = os.getenv(self.config.langsmith_api_key_env) or os.getenv("LANGCHAIN_API_KEY")
+        api_key = os.getenv(self.config.langsmith_api_key_env) or os.getenv(
+            "LANGCHAIN_API_KEY"
+        )
         if not api_key:
             LOGGER.info(
                 "LangSmith tracing disabled because neither %s nor LANGCHAIN_API_KEY is set.",
@@ -257,7 +310,9 @@ class LangSmithTracer:
         try:
             from langsmith import Client
         except ModuleNotFoundError:
-            LOGGER.warning("LangSmith SDK not installed. Install with: pip install langsmith")
+            LOGGER.warning(
+                "LangSmith SDK not installed. Install with: pip install langsmith"
+            )
             return
 
         try:
@@ -285,18 +340,22 @@ class LangSmithTracer:
         inputs: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         tags: list[str] | None = None,
+        thread_id: str | None = None,
     ) -> Any:
         run_id: str | None = None
         if self.enabled and self.client is not None:
             run_id = str(uuid.uuid4())
             try:
+                run_metadata = dict(metadata) if metadata else {}
+                if thread_id:
+                    run_metadata["thread_id"] = thread_id
                 kwargs: dict[str, Any] = {
                     "project_name": self.project_name,
                     "id": run_id,
                     "start_time": datetime.now(timezone.utc),
                 }
-                if metadata:
-                    kwargs["extra"] = {"metadata": metadata}
+                if run_metadata:
+                    kwargs["extra"] = {"metadata": run_metadata}
                 if tags:
                     kwargs["tags"] = tags
                 self.client.create_run(
@@ -319,6 +378,39 @@ class LangSmithTracer:
         )
         with trace_run:
             yield trace_run
+
+    def trace(
+        self,
+        name: str,
+        *,
+        inputs: dict[str, Any] | None = None,
+        outputs: dict[str, Any] | None = None,
+        run_type: str = "tool",
+        thread_id: str | None = None,
+    ) -> None:
+        if not self.enabled or self.client is None:
+            return
+        run_id = str(uuid.uuid4())
+        try:
+            run_metadata = {}
+            if thread_id:
+                run_metadata["thread_id"] = thread_id
+            kwargs: dict[str, Any] = {
+                "name": name,
+                "inputs": inputs or {},
+                "outputs": outputs or {},
+                "run_type": run_type,
+                "project_name": self.project_name,
+                "id": run_id,
+                "start_time": datetime.now(timezone.utc),
+                "end_time": datetime.now(timezone.utc),
+            }
+            if run_metadata:
+                kwargs["extra"] = {"metadata": run_metadata}
+            self.client.create_run(**kwargs)
+            LOGGER.info("LangSmith trace: %s (%s)", name, run_id)
+        except Exception as e:
+            LOGGER.warning("Failed to trace %s: %s", name, e)
 
 
 @dataclass
