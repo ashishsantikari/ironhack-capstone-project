@@ -59,6 +59,25 @@ class TestAudioDownloader(unittest.TestCase):
         video_id = self.downloader.get_video_id(url)
         self.assertEqual(video_id, "abc123XYZ")
 
+    def test_strip_playlist_from_url_with_list_param(self) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf"
+        clean = self.downloader._strip_playlist_from_url(url)
+        self.assertEqual(clean, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        self.assertNotIn("list=", clean)
+
+    def test_strip_playlist_from_url_with_index(self) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAX&index=3"
+        clean = self.downloader._strip_playlist_from_url(url)
+        self.assertEqual(clean, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        self.assertNotIn("list=", clean)
+        self.assertNotIn("index=", clean)
+
+    def test_strip_playlist_preserves_other_params(self) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAX&feature=share"
+        clean = self.downloader._strip_playlist_from_url(url)
+        self.assertIn("feature=share", clean)
+        self.assertNotIn("list=", clean)
+
     def test_is_video_processed_no_audio_file(self) -> None:
         with patch.object(Path, "exists", return_value=False):
             result = self.downloader.is_video_processed("nonexistent")

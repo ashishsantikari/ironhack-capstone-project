@@ -57,14 +57,15 @@ class AudioDownloader:
         cache = AudioDownloader._cache
         tracer = self.tracer()
         thread_id = AudioDownloader._thread_id
+        clean_url = self._strip_playlist_from_url(youtube_url)
         if cache is not None:
-            cached_value = cache.get(f"metadata:{youtube_url}")
+            cached_value = cache.get(f"metadata:{clean_url}")
             if cached_value is not None:
-                LOGGER.debug(f"Cache hit for metadata: {youtube_url}")
+                LOGGER.debug(f"Cache hit for metadata: {clean_url}")
                 if tracer:
                     tracer.trace(
                         name="get_video_metadata",
-                        inputs={"youtube_url": youtube_url},
+                        inputs={"youtube_url": clean_url},
                         outputs=cached_value,
                         run_type="tool",
                         thread_id=thread_id,
@@ -72,10 +73,10 @@ class AudioDownloader:
                 return cached_value
 
         try:
-            yt = self._get_youtube_object(youtube_url)
+            yt = self._get_youtube_object(clean_url)
             publish_date = getattr(yt, "publish_date", None)
             result = {
-                "video_id": self._extract_video_id(youtube_url),
+                "video_id": self._extract_video_id(clean_url),
                 "title": str(getattr(yt, "title", "") or ""),
                 "description": str(getattr(yt, "description", "") or ""),
                 "author": str(getattr(yt, "author", "") or ""),
@@ -83,19 +84,19 @@ class AudioDownloader:
                 "views": int(getattr(yt, "views", 0) or 0),
                 "publish_date": publish_date.isoformat() if publish_date else "",
                 "keywords": list(getattr(yt, "keywords", []) or []),
-                "youtube_url": youtube_url,
+                "youtube_url": clean_url,
             }
         except Exception as exc:
             LOGGER.warning(f"pytubefix failed, falling back to oembed: {exc}")
-            result = self._get_metadata_oembed(youtube_url)
+            result = self._get_metadata_oembed(clean_url)
 
         if cache is not None:
-            cache.set(f"metadata:{youtube_url}", result, ttl=86400)
+            cache.set(f"metadata:{clean_url}", result, ttl=86400)
 
         if tracer:
             tracer.trace(
                 name="get_video_metadata",
-                inputs={"youtube_url": youtube_url},
+                inputs={"youtube_url": clean_url},
                 outputs=result,
                 run_type="tool",
                 thread_id=thread_id,
@@ -127,32 +128,33 @@ class AudioDownloader:
         cache = AudioDownloader._cache
         tracer = self.tracer()
         thread_id = AudioDownloader._thread_id
+        clean_url = self._strip_playlist_from_url(youtube_url)
         if cache is not None:
-            cached_value = cache.get(f"videoid:{youtube_url}")
+            cached_value = cache.get(f"videoid:{clean_url}")
             if cached_value is not None:
                 if tracer:
                     tracer.trace(
                         name="get_video_id",
-                        inputs={"youtube_url": youtube_url},
+                        inputs={"youtube_url": clean_url},
                         outputs={"video_id": cached_value},
                         run_type="tool",
                         thread_id=thread_id,
                     )
                 return cached_value
 
-        if not self._is_valid_youtube_url(youtube_url):
+        if not self._is_valid_youtube_url(clean_url):
             raise ValueError(
                 "Invalid YouTube URL. Please provide a valid youtube.com or youtu.be link."
             )
-        video_id = self._extract_video_id(youtube_url)
+        video_id = self._extract_video_id(clean_url)
 
         if cache is not None:
-            cache.set(f"videoid:{youtube_url}", video_id, ttl=86400)
+            cache.set(f"videoid:{clean_url}", video_id, ttl=86400)
 
         if tracer:
             tracer.trace(
                 name="get_video_id",
-                inputs={"youtube_url": youtube_url},
+                inputs={"youtube_url": clean_url},
                 outputs={"video_id": video_id},
                 run_type="tool",
                 thread_id=thread_id,
@@ -255,9 +257,21 @@ class AudioDownloader:
                 "Missing dependency 'pytubefix'. Install it with: pip install pytubefix"
             ) from exc
 
-        if not self._is_valid_youtube_url(youtube_url):
+        clean_url = self._strip_playlist_from_url(youtube_url)
+        if not self._is_valid_youtube_url(clean_url):
             raise ValueError(
                 "Invalid YouTube URL. Please provide a valid youtube.com or youtu.be link."
             )
 
-        return YouTube(youtube_url)
+        return YouTube(clean_url)
+
+    def _strip_playlist_from_url(self, url: str) -> str:
+        """Remove playlist parameters from YouTube URL."""
+        parsed = urlparse(url)
+        query_params = parse_qs(parsed.query)
+        query_params.pop("list", None)
+        query_params.pop("index", None)
+        new_query = "&".join(f"{k}={v[0]}" for k, v in query_params.items())
+        if new_query:
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{new_query}"
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"

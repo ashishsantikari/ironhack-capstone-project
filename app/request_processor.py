@@ -660,8 +660,22 @@ class RequestProcessor:
         url = youtube_url.strip()
         if not url:
             return ""
+        url = self._strip_playlist_from_url(url)
         seconds = max(0, int(start_seconds))
         separator = "&" if "?" in url else "?"
         if "t=" in url:
             return url
         return f"{url}{separator}t={seconds}s"
+
+    def _strip_playlist_from_url(self, url: str) -> str:
+        """Remove playlist parameters from YouTube URL."""
+        from urllib.parse import parse_qs, urlparse
+
+        parsed = urlparse(url)
+        query_params = parse_qs(parsed.query)
+        query_params.pop("list", None)
+        query_params.pop("index", None)
+        new_query = "&".join(f"{k}={v[0]}" for k, v in query_params.items())
+        if new_query:
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{new_query}"
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"

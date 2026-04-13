@@ -109,7 +109,8 @@ class TestLangChainToolChatbot(unittest.TestCase):
         mock_processor = MagicMock()
 
         chatbot = LangChainToolChatbot(processor=mock_processor, config=mock_config)
-        self.assertIsNone(chatbot._agent_executor)
+        self.assertIsNone(chatbot._agent_graph)
+        self.assertEqual(chatbot._tools, [])
 
     def test_init_with_llm_no_key(self) -> None:
         mock_config = MagicMock()
