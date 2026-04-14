@@ -214,6 +214,10 @@ export default function NeonChatbot() {
     } finally {
       setIsLoading(false);
       abortControllerRef.current = null;
+      
+      // Mark that user has started a conversation (for Evaluate link visibility)
+      localStorage.setItem('has_conversation', 'true');
+      
       inputRef.current?.focus();
     }
   };
