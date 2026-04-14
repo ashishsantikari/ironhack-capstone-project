@@ -10,6 +10,8 @@ export default defineConfig({
   vite: {
     plugins: [tailwindcss()],
     server: {
+      port: 4321,
+      host: true,
       proxy: {
         '/chat': 'http://localhost:8000',
         '/stream': 'http://localhost:8000',
@@ -19,9 +21,6 @@ export default defineConfig({
       },
     },
   },
-  server: {
-    port: 3000,
-    host: true,
-  },
   output: 'static',
+  prefetch: false,
 });

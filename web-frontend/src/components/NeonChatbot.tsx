@@ -31,6 +31,14 @@ function extractYouTubeId(url: string): string | null {
   return null;
 }
 
+function extractVideoUrlFromChunks(chunks: Array<{youtube_url?: string; timestamped_url?: string}>): string | null {
+  for (const chunk of chunks) {
+    if (chunk.youtube_url) return chunk.youtube_url;
+    if (chunk.timestamped_url) return chunk.timestamped_url;
+  }
+  return null;
+}
+
 function validateVideoUrl(videoUrl: string | null, chunks: Array<{youtube_url?: string}>): boolean {
   if (!videoUrl) return false;
   const currentId = extractYouTubeId(videoUrl);
@@ -150,30 +158,37 @@ export default function NeonChatbot() {
               ));
               
               // Detect if this is initial video URL entry
-              const isYouTubeUrl = /youtube\.com|youtu\.be/.test(userMessage);
+              const isYouTubeUrl = /youtube.com|youtu.be/.test(userMessage);
               
-              // Validate video URL against chunks before any state changes
-              const isValidVideo = validateVideoUrl(videoUrl, msgChunks);
+              // If video_url is null, try to get it from chunks (which have the correct metadata)
+              let resolvedVideoUrl = videoUrl;
+              if (!resolvedVideoUrl && msgChunks.length > 0) {
+                const fallbackUrl = extractVideoUrlFromChunks(msgChunks);
+                if (fallbackUrl) resolvedVideoUrl = fallbackUrl;
+              }
+              
+              // Validate the resolved video URL against chunks
+              const isValidVideo = validateVideoUrl(resolvedVideoUrl, msgChunks);
               
               // If first time seeing video URL, just initialize (don't show player yet)
-              if (isYouTubeUrl && !videoInitialized && videoUrl) {
-                setCurrentVideoUrl(videoUrl);
+              if (isYouTubeUrl && !videoInitialized && resolvedVideoUrl) {
+                setCurrentVideoUrl(resolvedVideoUrl);
                 setCurrentTimestamp(videoTimestamp);
                 setVideoInitialized(true);
-              } else if (!isYouTubeUrl && videoUrl && isValidVideo) {
+              } else if (!isYouTubeUrl && resolvedVideoUrl && isValidVideo) {
                 // For non-URL messages, only update if URL is valid (matches chunk metadata)
-                setCurrentVideoUrl(videoUrl);
+                setCurrentVideoUrl(resolvedVideoUrl);
               }
               
               // Show player only if user explicitly wants to watch.
               // Strip URLs from the message before checking keywords so that
-              // "youtube.com/watch?v=..." doesn't falsely trigger hasVideoIntent.
-              const messageWithoutUrls = userMessage.replace(/https?:\/\/\S+/gi, '');
+              // youtube.com/watch?v=... doesnt falsely trigger hasVideoIntent.
+              const messageWithoutUrls = userMessage.replace(/https?:\/\/\\S+/gi, '');
               const hasVideoIntent = /\b(video|watch|play|display|show)\b/i.test(messageWithoutUrls);
               
-              // Only show player if video URL validates against chunks
+// Only show player if video URL validates against chunks
               if (isValidVideo && (parsed.show_video || hasVideoIntent)) {
-                setCurrentVideoUrl(videoUrl);
+                setCurrentVideoUrl(resolvedVideoUrl);
                 setCurrentTimestamp(videoTimestamp);
                 setShowPlayer(true);
                 if (!videoInitialized) setVideoInitialized(true);
@@ -213,21 +228,21 @@ export default function NeonChatbot() {
   return (
     <div className="min-h-screen bg-black text-white font-sans relative overflow-hidden">
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute top-1/4 left-1/4 w-96 h-96 bg-cyan-500/10 rounded-full blur-3xl" />
-        <div className="absolute bottom-1/4 right-1/4 w-96 h-96 bg-purple-500/10 rounded-full blur-3xl" />
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[800px] h-[800px] bg-pink-500/5 rounded-full blur-3xl" />
+        <div className="absolute top-1/4 left-1/4 w-96 h-96 bg-red-500/10 rounded-full blur-3xl" />
+        <div className="absolute bottom-1/4 right-1/4 w-96 h-96 bg-red-600/10 rounded-full blur-3xl" />
+        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[800px] h-[800px] bg-red-400/5 rounded-full blur-3xl" />
       </div>
       
       <div className="relative z-10 max-w-4xl mx-auto p-6 min-h-screen flex flex-col">
         <header className="text-center py-8 mb-4">
-          <h1 className="text-4xl font-bold bg-gradient-to-r from-cyan-400 via-purple-400 to-pink-400 bg-clip-text text-transparent mb-2">
+          <h1 className="text-4xl font-bold bg-gradient-to-r from-red-400 via-red-500 to-red-600 bg-clip-text text-transparent mb-2">
             YouTube Q&A Assistant
           </h1>
           <p className="text-gray-400">Share a YouTube URL and ask questions about its content</p>
         </header>
 
         {showPlayer && currentVideoUrl && extractYouTubeId(currentVideoUrl) && (
-          <div className="mb-6 rounded-xl overflow-hidden border border-purple-500/30 shadow-[0_0_30px_rgba(168,85,247,0.2)]">
+          <div className="mb-6 rounded-xl overflow-hidden border border-red-500/30 shadow-[0_0_30px_rgba(220,38,38,0.2)]">
             <iframe
               key={`${extractYouTubeId(currentVideoUrl)}-${currentTimestamp}`}
               width="100%"
@@ -238,7 +253,7 @@ export default function NeonChatbot() {
               allowFullScreen
               className="w-full"
             />
-            <div className="flex justify-between items-center px-3 py-2 bg-purple-900/30">
+            <div className="flex justify-between items-center px-3 py-2 bg-red-900/30">
               <button 
                 onClick={() => setShowPlayer(false)}
                 className="text-xs text-gray-400 hover:text-white"
@@ -246,7 +261,7 @@ export default function NeonChatbot() {
                 Hide Player
               </button>
               {currentTimestamp > 0 && (
-                <span className="text-xs text-purple-400">
+                <span className="text-xs text-red-400">
                   Playing from {formatTime(currentTimestamp)}
                 </span>
               )}
@@ -256,7 +271,7 @@ export default function NeonChatbot() {
 
         {/* Thumbnail when video initialized but player hidden */}
         {videoInitialized && !showPlayer && currentVideoUrl && extractYouTubeId(currentVideoUrl) && (
-          <div className="mb-6 rounded-xl overflow-hidden border border-purple-500/20">
+          <div className="mb-6 rounded-xl overflow-hidden border border-red-500/20">
             <div className="relative">
               <img
                 src={`https://img.youtube.com/vi/${extractYouTubeId(currentVideoUrl)}/hqdefault.jpg`}
@@ -267,15 +282,15 @@ export default function NeonChatbot() {
                 onClick={() => setShowPlayer(true)}
                 className="absolute inset-0 flex items-center justify-center bg-black/50 hover:bg-black/60 transition-colors"
               >
-                <div className="w-16 h-16 rounded-full bg-purple-600 flex items-center justify-center shadow-lg">
+                <div className="w-16 h-16 rounded-full bg-red-600 flex items-center justify-center shadow-lg">
                   <svg className="w-8 h-8 text-white ml-1" fill="currentColor" viewBox="0 0 24 24">
                     <path d="M8 5v14l11-7z"/>
                   </svg>
                 </div>
               </button>
             </div>
-            <div className="px-3 py-2 bg-purple-900/20 text-center">
-              <span className="text-xs text-purple-400">Click to play video</span>
+            <div className="px-3 py-2 bg-red-900/20 text-center">
+              <span className="text-xs text-red-400">Click to play video</span>
             </div>
           </div>
         )}
@@ -283,8 +298,8 @@ export default function NeonChatbot() {
         <div className="flex-1 space-y-4 mb-6 overflow-y-auto max-h-[500px] pr-2 custom-scrollbar">
           {messages.length === 0 && (
             <div className="text-center text-gray-500 py-12">
-              <div className="w-16 h-16 mx-auto mb-4 rounded-full border-2 border-dashed border-purple-500/30 flex items-center justify-center">
-                <svg className="w-8 h-8 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <div className="w-16 h-16 mx-auto mb-4 rounded-full border-2 border-dashed border-red-500/30 flex items-center justify-center">
+                <svg className="w-8 h-8 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
                 </svg>
               </div>
@@ -301,26 +316,26 @@ export default function NeonChatbot() {
               <div
                 className={`max-w-[80%] rounded-2xl px-5 py-3 ${
                   msg.role === 'user'
-                    ? 'bg-gradient-to-r from-cyan-500/20 to-purple-500/20 border border-cyan-500/30'
-                    : 'bg-gradient-to-r from-purple-500/10 to-pink-500/10 border border-purple-500/20'
+                    ? 'bg-gradient-to-r from-red-500/20 to-red-600/20 border border-red-500/30'
+                    : 'bg-gradient-to-r from-red-500/10 to-red-500/10 border border-red-500/20'
                 }`}
               >
                 {msg.isLoading ? (
                   <div className="flex items-center gap-2">
                     <div className="flex gap-1">
-                      <span className="w-2 h-2 bg-purple-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                      <span className="w-2 h-2 bg-purple-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
-                      <span className="w-2 h-2 bg-purple-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
+                      <span className="w-2 h-2 bg-red-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
+                      <span className="w-2 h-2 bg-red-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
+                      <span className="w-2 h-2 bg-red-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
                     </div>
-                    <span className="text-purple-400 text-sm">Thinking...</span>
+                    <span className="text-red-400 text-sm">Thinking...</span>
                   </div>
                 ) : (
                   <>
                     <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
                     
                     {msg.chunks && msg.chunks.length > 0 && (
-                      <div className="mt-4 pt-4 border-t border-purple-500/20">
-                        <p className="text-xs text-purple-400 mb-2">Sources:</p>
+                      <div className="mt-4 pt-4 border-t border-red-500/20">
+                        <p className="text-xs text-red-400 mb-2">Sources:</p>
                         <div className="space-y-2">
                           {msg.chunks.slice(0, 3).map((chunk, idx) => (
                             <div key={idx} className="flex items-center gap-2">
@@ -335,21 +350,21 @@ export default function NeonChatbot() {
                                     setShowPlayer(true);
                                   }
                                 }}
-                                className="flex-shrink-0 w-8 h-8 flex items-center justify-center bg-purple-600 hover:bg-purple-500 rounded-full transition-colors"
+                                className="flex-shrink-0 w-8 h-8 flex items-center justify-center bg-red-600 hover:bg-red-500 rounded-full transition-colors"
                                 title="Play from timestamp"
                               >
                                 <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
                                   <path d="M8 5v14l11-7z"/>
                                 </svg>
                               </button>
-                              <span className="text-xs text-purple-400 font-mono">
+                              <span className="text-xs text-red-400 font-mono">
                                 {formatTime(chunk.start_seconds)}
                               </span>
                               <a
                                 href={chunk.timestamped_url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="flex-1 text-sm text-cyan-400 hover:text-cyan-300 transition-colors truncate"
+                                className="flex-1 text-sm text-red-400 hover:text-red-300 transition-colors truncate"
                               >
                                 {chunk.text.substring(0, 60)}...
                               </a>
@@ -367,8 +382,8 @@ export default function NeonChatbot() {
         </div>
 
         <div className="relative">
-          <div className="absolute inset-0 bg-gradient-to-r from-cyan-500/20 via-purple-500/20 to-pink-500/20 rounded-2xl blur-xl" />
-          <div className="relative flex items-center gap-3 bg-black/50 backdrop-blur-xl rounded-2xl border border-purple-500/30 p-3">
+          <div className="absolute inset-0 bg-gradient-to-r from-red-500/20 via-red-600/20 to-red-500/20 rounded-2xl blur-xl" />
+          <div className="relative flex items-center gap-3 bg-black/50 backdrop-blur-xl rounded-2xl border border-red-500/30 p-3">
             <input
               ref={inputRef}
               type="text"
@@ -382,7 +397,7 @@ export default function NeonChatbot() {
             <button
               onClick={sendMessage}
               disabled={!input.trim() || isLoading}
-              className="px-6 py-2.5 bg-gradient-to-r from-cyan-500 to-purple-500 rounded-xl font-medium text-sm text-black disabled:opacity-50 disabled:cursor-not-allowed hover:opacity-90 transition-all hover:shadow-[0_0_20px_rgba(168,85,247,0.4)]"
+              className="px-6 py-2.5 bg-gradient-to-r from-red-500 to-red-600 rounded-xl font-medium text-sm text-black disabled:opacity-50 disabled:cursor-not-allowed hover:opacity-90 transition-all hover:shadow-[0_0_20px_rgba(220,38,38,0.4)]"
             >
               Send
             </button>
