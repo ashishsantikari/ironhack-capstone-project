@@ -237,6 +237,12 @@ Your workflow:
 7. Include timestamp references [T+MM:SS] when citing video content
 8. Provide source URLs with timestamps for claims
 
+IMPORTANT - Video Display:
+- When user says "show video", "play video", "watch", "show me the video", or similar, respond that you CAN show them the video directly in the chat
+- The frontend will automatically embed the YouTube player
+- Do NOT say you can't show videos - just confirm you'll embed it
+- If user asks to watch/see/play the video, say something like "I'll embed the video for you below!" or "Here's the video for you to watch:"
+
 Be concise, friendly, and helpful. Always confirm when video is ready for questions."""
 
         llm_with_tools = self._llm.bind_tools(self._tools)
@@ -467,7 +473,7 @@ Be concise, friendly, and helpful. Always confirm when video is ready for questi
             self.processor.tracer.trace(
                 name="user_question",
                 inputs={"question": user_message},
-                run_type="chat",
+                run_type="chain",
                 thread_id=state.thread_id,
             )
 
@@ -480,13 +486,46 @@ Be concise, friendly, and helpful. Always confirm when video is ready for questi
         }
         yield {"type": "progress_commit", "state": state}
 
-        show_video = state.video_ready and not state.video_shown_in_chat
+        video_keywords = [
+            "video",
+            "watch",
+            "play",
+            "show me",
+            "display",
+            "watch video",
+            "play video",
+        ]
+        user_lower = user_message.lower()
+        wants_video = any(kw in user_lower for kw in video_keywords)
+
+        # Detect if this is initial video URL being shared (not a follow-up question)
+        is_youtube_url = "youtube.com" in user_lower or "youtu.be" in user_lower
+        is_initial_share = is_youtube_url and not state.video_ready
+
+        # Only show embedded player if user explicitly wants to watch
+        show_video = wants_video
+
+        # Get video URL from state for the response
+        video_url_from_state = state.current_video_url
+
+        # Always include video_url in response, let frontend decide display
         answer_json = self.processor.process_question(
             user_message, show_video=show_video
         )
 
-        if show_video:
-            state.video_shown_in_chat = True
+        # Inject video_url from state into response if not present
+        try:
+            data = json.loads(answer_json)
+            if not data.get("video_url") and video_url_from_state:
+                data["video_url"] = video_url_from_state
+            answer_json = json.dumps(data)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        # If this is initial share, mark it but don't auto-play
+        if is_initial_share:
+            state.video_ready = True
+            state.video_shown_in_chat = False  # Will be shown as thumbnail first
 
         try:
             data = json.loads(answer_json)

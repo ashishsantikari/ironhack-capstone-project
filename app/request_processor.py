@@ -612,7 +612,8 @@ class RequestProcessor:
             response = {
                 "answer": answer,
                 "video_url": self.current_youtube_url,
-                "show_video": show_video,  # NEW: flag to indicate if video player should be shown
+                "video_timestamp": chunks[0].get("start_seconds", 0) if chunks else 0,
+                "show_video": show_video,
                 "chunks": chunks,
                 "diagnostics": diagnostics.to_dict()
                 if self.config.show_rag_diagnostics_in_chat
