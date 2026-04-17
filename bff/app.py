@@ -186,33 +186,45 @@ async def stream_chat(message: ChatMessage):
     from fastapi.responses import StreamingResponse
 
     async def event_generator():
+        # Use standardized error format: {"type": "error", "content": "message"}
         if not bff.available:
-            yield 'data: {"error": "Backend not available"}\n\n'
+            yield 'data: {"type": "error", "content": "Backend not available"}\n\n'
+            yield 'data: {"type": "done"}\n\n'
             return
 
         if bff._chatbot is None or bff._state is None:
-            yield 'data: {"error": "Backend not initialized"}\n\n'
+            yield 'data: {"type": "error", "content": "Backend not initialized"}\n\n'
+            yield 'data: {"type": "done"}\n\n'
             return
 
         text = message.message.strip()
         if not text:
-            yield 'data: {"error": "Empty message"}\n\n'
+            yield 'data: {"type": "error", "content": "Empty message"}\n\n'
+            yield 'data: {"type": "done"}\n\n'
             return
 
-        for event in bff._chatbot.respond_stream(
-            user_message=text,
-            history=message.history,
-            state=bff._state,
-        ):
-            event_type = str(event.get("type", ""))
-            content = event.get("content")
+        try:
+            for event in bff._chatbot.respond_stream(
+                user_message=text,
+                history=message.history,
+                state=bff._state,
+            ):
+                event_type = str(event.get("type", ""))
+                content = event.get("content")
 
-            if event_type == "final":
-                bff._state = event.get("state", bff._state)
+                if event_type == "final":
+                    bff._state = event.get("state", bff._state)
 
-            yield f"data: {json.dumps({'type': event_type, 'content': content})}\n\n"
+                yield f"data: {json.dumps({'type': event_type, 'content': content})}\n\n"
 
-        yield 'data: {"type": "done"}\n\n'
+            # Always send done event on successful completion
+            yield 'data: {"type": "done"}\n\n'
+
+        except Exception as e:
+            # Handle exceptions gracefully - send error event and close stream
+            error_msg = f"Stream error: {str(e)}"
+            yield f"data: {json.dumps({'type': 'error', 'content': error_msg})}\n\n"
+            yield 'data: {"type": "done"}\n\n'
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

@@ -21,4 +21,10 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["app"]
+packages = ["app", "tests.benchmarks"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/benchmarks"]
+markers = [
+    "benchmark: marks tests as benchmark tests (deselect with '-m \"not benchmark\"')",
+]

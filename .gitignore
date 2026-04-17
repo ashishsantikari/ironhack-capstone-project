@@ -2,6 +2,8 @@ __pycache__/*
 app/__pycache__/*
 build/*
 capstone_project.egg-info/
+benchmark_results/
 data/
 tests/__pycache__/
 .env
+bff/**

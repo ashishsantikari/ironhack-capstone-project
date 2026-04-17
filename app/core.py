@@ -119,7 +119,7 @@ class AppConfig:
     transcription_min_silence_len_ms: int = 700
     transcription_seek_step_ms: int = 10
     transcription_silence_thresh_db_offset: float = -16.0
-    transcription_parallel_workers: int = 4
+    transcription_parallel_workers: int = 30
     transcript_chunk_max_words: int = 120
     transcript_chunk_max_seconds: float = 45.0
     transcript_chunk_overlap_ratio: float = 0.10
@@ -137,6 +137,10 @@ class AppConfig:
     openai_embedding_model: str = "text-embedding-3-large"
     openai_chat_model: str = "gpt-4o-mini"
     fallback_to_local_on_openai_network_error: bool = True
+    mlx_whisper_tiny: str = "mlx-community/whisper-tiny-mlx"
+    mlx_whisper_small: str = "mlx-community/whisper-small-mlx"
+    mlx_whisper_base: str = "mlx-community/whisper-base-mlx"
+    use_mlx_whisper: bool = False
     use_langsmith_tracing: bool = True
     langsmith_api_key_env: str = "LANGSMITH_API_KEY"
     langsmith_endpoint: str | None = None
@@ -145,8 +149,8 @@ class AppConfig:
     use_nearest_match_fallback: bool = True
     enforce_video_scope_guardrail: bool = False
     guardrail_min_relevance_score: float = 0.35
-    top_k: int = 5
-    score_threshold: float = 0.70
+    top_k: int = 3
+    score_threshold: float = 0.3
 
     def __post_init__(self) -> None:
         # Optional runtime switches; defaults remain local-first.
@@ -169,6 +173,11 @@ class AppConfig:
         self.openai_transcription_model = os.getenv(
             "OPENAI_TRANSCRIPTION_MODEL", self.openai_transcription_model
         )
+        self.use_mlx_whisper = _env_bool("USE_MLX_WHISPER", self.use_mlx_whisper)
+        self.mlx_whisper_tiny = os.getenv("MLX_WHISPER_TINY", self.mlx_whisper_tiny)
+        self.mlx_whisper_small = os.getenv("MLX_WHISPER_SMALL", self.mlx_whisper_small)
+        self.mlx_whisper_base = os.getenv("MLX_WHISPER_BASE", self.mlx_whisper_base)
+        self.openai_base_url = os.getenv("OPENAI_BASE_URL", self.openai_base_url)
 
 
 @log_call

@@ -102,6 +102,15 @@ export default function NeonChatbot() {
     let videoUrl: string | null = null;
     let msgChunks: Array<{text: string; start_seconds: number; end_seconds: number; timestamped_url: string}> = [];
     
+    // Add stream timeout protection (5 minutes)
+    const STREAM_TIMEOUT_MS = 300000;
+    const streamTimeout = setTimeout(() => {
+      console.error('Stream timeout after 5 minutes - aborting');
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    }, STREAM_TIMEOUT_MS);
+    
     try {
       const response = await fetch('/stream', {
         method: 'POST',
@@ -119,19 +128,43 @@ export default function NeonChatbot() {
       if (!reader) throw new Error('No response body');
       
       const decoder = new TextDecoder();
+      let buffer = '';  // Buffer for incomplete SSE lines across chunks
+      let shouldStop = false;  // Flag to exit outer loop
       
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         
         const chunk = decoder.decode(value);
-        const lines = chunk.split('\n');
+        buffer += chunk;  // Append chunk to buffer
+        
+        const lines = buffer.split('\n');
+        
+        // Keep the last line in buffer if chunk doesn't end with newline
+        // This handles SSE events split across multiple TCP packets
+        if (!chunk.endsWith('\n')) {
+          buffer = lines.pop() || '';
+        } else {
+          buffer = '';
+        }
         
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
           
           try {
             const event = JSON.parse(line.slice(6));
+            
+            // Handle error events
+            if (event.type === 'error') {
+              console.error('Backend error:', event.content);
+              setMessages(prev => prev.map(msg => 
+                msg.id === loadingMessageId 
+                  ? { ...msg, content: `Error: ${event.content}`, isLoading: false }
+                  : msg
+              ));
+              shouldStop = true;
+              break;
+            }
             
             if (event.type === 'progress_partial' || event.type === 'progress_commit') {
               currentContent = (event.content || currentContent);
@@ -143,19 +176,33 @@ export default function NeonChatbot() {
             }
             
             if (event.type === 'final') {
-              const parsed = JSON.parse(event.content || '{}');
-              currentContent = parsed.answer || currentContent;
+              let parsed: any = {};
+              
+              try {
+                // Handle different content formats (string JSON, object, or null)
+                if (typeof event.content === 'string' && event.content.trim()) {
+                  parsed = JSON.parse(event.content);
+                } else if (typeof event.content === 'object' && event.content !== null) {
+                  parsed = event.content;
+                } else {
+                  console.warn('Final event has no content, using defaults');
+                  parsed = { answer: '', chunks: [], video_url: null };
+                }
+              } catch (parseError) {
+                console.error('Failed to parse final event content:', event.content, parseError);
+                parsed = { 
+                  answer: 'Error processing response. Please try again.', 
+                  chunks: [], 
+                  video_url: null 
+                };
+              }
+              
+              currentContent = parsed.answer || currentContent || 'Response received';
               videoUrl = parsed.video_url;  // Use video_url from state
               msgChunks = parsed.chunks || [];
               
               // Get timestamp from response
               const videoTimestamp = parsed.video_timestamp || 0;
-              
-              setMessages(prev => prev.map(msg => 
-                msg.id === loadingMessageId 
-                  ? { ...msg, content: currentContent, chunks: msgChunks, isLoading: false }
-                  : msg
-              ));
               
               // Detect if this is initial video URL entry
               const isYouTubeUrl = /youtube.com|youtu.be/.test(userMessage);
@@ -183,35 +230,58 @@ export default function NeonChatbot() {
               // Show player only if user explicitly wants to watch.
               // Strip URLs from the message before checking keywords so that
               // youtube.com/watch?v=... doesnt falsely trigger hasVideoIntent.
-              const messageWithoutUrls = userMessage.replace(/https?:\/\/\\S+/gi, '');
+              const messageWithoutUrls = userMessage.replace(/https?:\/\/\S+/gi, '');
               const hasVideoIntent = /\b(video|watch|play|display|show)\b/i.test(messageWithoutUrls);
               
-// Only show player if video URL validates against chunks
+              // Only show player if video URL validates against chunks
               if (isValidVideo && (parsed.show_video || hasVideoIntent)) {
                 setCurrentVideoUrl(resolvedVideoUrl);
                 setCurrentTimestamp(videoTimestamp);
                 setShowPlayer(true);
                 if (!videoInitialized) setVideoInitialized(true);
               }
+              
+              // Update message state with final content
+              setMessages(prev => prev.map(msg => 
+                msg.id === loadingMessageId 
+                  ? { ...msg, content: currentContent, chunks: msgChunks, isLoading: false }
+                  : msg
+              ));
             }
             
             if (event.type === 'done' || event.type === 'final') {
-              break;
+              shouldStop = true;
+              break;  // Break from for loop
             }
-          } catch {
-            // Skip invalid JSON
+          } catch (parseError) {
+            // Skip invalid JSON - likely an incomplete line from chunked SSE
+            console.warn('Failed to parse SSE event line (likely incomplete):', line.substring(0, 100));
+            continue;
           }
         }
+        
+        // Check if we should stop the outer while loop
+        if (shouldStop) break;
       }
     } catch (error) {
       if ((error as Error).name !== 'AbortError') {
+        console.error('Stream error:', error);
         setMessages(prev => prev.map(msg => 
           msg.id === loadingMessageId 
             ? { ...msg, content: 'Sorry, something went wrong. Please try again.', isLoading: false }
             : msg
         ));
+      } else {
+        // Handle timeout/abort
+        console.warn('Stream aborted (likely timeout)');
+        setMessages(prev => prev.map(msg => 
+          msg.id === loadingMessageId 
+            ? { ...msg, content: 'Request timed out. Please try again.', isLoading: false }
+            : msg
+        ));
       }
     } finally {
+      clearTimeout(streamTimeout);  // Clear the timeout
       setIsLoading(false);
       abortControllerRef.current = null;
       
